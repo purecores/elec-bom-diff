@@ -1,0 +1,758 @@
+import {
+  getL2GroupInfo,
+  isElectricalL2Code,
+  RS_GROUP_ORDER,
+} from './l2Catalog';
+import type {
+  BomComparisonResult,
+  BomSourceStyle,
+  BomTreeNode,
+  ComparisonOptions,
+  DiffOccurrence,
+  DiffRow,
+  DiffStatus,
+  GroupComparisonSummary,
+  L2GroupSummary,
+  MaterialCategory,
+  ParsedBom,
+  RawBomDataset,
+  SubstituteRule,
+  VcChecklistData,
+  VcCrossCheckRow,
+  VcCrossCheckSummary,
+} from './types';
+
+const EPS = 1e-6;
+
+const STATUS_PRIORITY: Record<DiffStatus, number> = {
+  only_a: 0,
+  only_b: 1,
+  qty_diff: 2,
+  moved: 3,
+  match: 4,
+};
+
+const CORE_KEYWORDS = [
+  'CONTROL PANEL',
+  'OPERATING BOX',
+  'SWITCH BOX',
+  'FREQUENCY CONTROLLER',
+  'POWER-SUPPLY',
+  'POWER SUPPLY',
+  'MODULE ',
+  'PLC',
+  'BECKHOFF',
+  'RELAY',
+  'CONTACTOR',
+  'CIRCUIT BREAKER',
+  'BREAKER',
+  'SENSOR',
+  'PROXIMITY',
+  'ENCODER',
+  'PUSH BUTTON',
+  'SELECTOR',
+  'SWITCH',
+  'LIGHT EMITTING DIODE',
+  'LED',
+  'LAMP',
+  'BUZZER',
+  'TRANSFORMER',
+  'FILTER',
+  'INVERTER',
+  'DRIVE',
+  'HMI',
+  'TOUCH',
+  'INTERFACE',
+  'FAN',
+  'MOTOR',
+  'VALVE',
+];
+
+const CABLE_KEYWORDS = [
+  'CABLE ',
+  'WIRE ',
+  'PROFINET',
+  'INSULATING PLASTIC TUBE',
+  'PLASTIC SPIRAL',
+  'CABLE DUCT',
+  'HOSE',
+  'CONDUIT',
+];
+
+const CONSUMABLE_KEYWORDS = [
+  'DUMMY',
+  'END SLEEVE',
+  'FERRULE',
+  'SCREWED JOINT',
+  'SCREWED HOSE',
+  'REDUCTION ',
+  'LABEL',
+  'SIGN',
+  'CABLE TIE',
+  'SCREW',
+  'DISK',
+  'NUT',
+  'WASHER',
+  'PROTECTION',
+  'COVERING PLATE',
+  'UNMACHINED',
+  'SEALING PLATE',
+  'SPACER PLATE',
+];
+
+const TERMINAL_KEYWORDS = [
+  'TERMINAL',
+  'DIODE CLAMP',
+  'COVER PLATE',
+  'DESIGNATION PLATE',
+  'ENDWINKEL',
+  'MARKER',
+  'INSERTION MARKER',
+  'PLUG',
+  'SOCKET',
+  'CONNECTOR',
+  'RJ45',
+  'CANOPEN',
+];
+
+export function classifyMaterialCategory(
+  description: string,
+  uom: string
+): MaterialCategory {
+  const upper = description.toUpperCase();
+  const unit = uom.trim().toUpperCase();
+
+  if (CORE_KEYWORDS.some((kw) => upper.includes(kw))) {
+    return 'core';
+  }
+  if (unit === 'M' || CABLE_KEYWORDS.some((kw) => upper.includes(kw))) {
+    return 'cable';
+  }
+  if (CONSUMABLE_KEYWORDS.some((kw) => upper.includes(kw))) {
+    return 'consumable';
+  }
+  if (TERMINAL_KEYWORDS.some((kw) => upper.includes(kw))) {
+    return 'terminal';
+  }
+  return 'core';
+}
+
+function l2SortWeight(code: string, isElectrical: boolean): [number, number, string] {
+  const idx = RS_GROUP_ORDER.indexOf(code);
+  if (idx !== -1) return [0, idx, code];
+  return [isElectrical ? 1 : 2, 999, code];
+}
+
+function compareL2Codes(
+  a: { code: string; isElectrical: boolean },
+  b: { code: string; isElectrical: boolean }
+): number {
+  const wa = l2SortWeight(a.code, a.isElectrical);
+  const wb = l2SortWeight(b.code, b.isElectrical);
+  if (wa[0] !== wb[0]) return wa[0] - wb[0];
+  if (wa[1] !== wb[1]) return wa[1] - wb[1];
+  return wa[2].localeCompare(wb[2]);
+}
+
+export function parseBomDataset(raw: RawBomDataset): ParsedBom {
+  const roots: BomTreeNode[] = [];
+  const stack: BomTreeNode[] = [];
+
+  for (const row of raw.rows) {
+    while (stack.length > 0 && stack[stack.length - 1].level >= row.level) {
+      stack.pop();
+    }
+
+    const ancestorPath = stack.map((n) => n.component);
+    const l1Ancestor = stack.find((n) => n.level === 1);
+    const l2Ancestor = stack.find((n) => n.level === 2);
+
+    const l1Group = row.level === 1 ? row.component : (l1Ancestor?.component ?? '');
+    const l2Group = row.level === 2 ? row.component : (l2Ancestor?.component ?? '');
+    const isElectrical = l2Group ? isElectricalL2Code(l2Group) : false;
+
+    const node: BomTreeNode = {
+      ...row,
+      id: `r${row.rowIndex}`,
+      l1Group,
+      l2Group,
+      isElectrical,
+      isSNumber: false,
+      ancestorPath,
+      children: [],
+    };
+
+    if (stack.length === 0) {
+      roots.push(node);
+    } else {
+      stack[stack.length - 1].children.push(node);
+    }
+    stack.push(node);
+  }
+
+  let electricalRowCount = 0;
+  let mechanicalRowCount = 0;
+  let elecL3Total = 0;
+  let elecL3WithChildren = 0;
+  const l2Nodes: BomTreeNode[] = [];
+
+  const finalize = (node: BomTreeNode) => {
+    node.isSNumber = node.children.length > 0;
+    if (node.level >= 2) {
+      if (node.isElectrical) electricalRowCount += 1;
+      else mechanicalRowCount += 1;
+    }
+    if (node.level === 2) {
+      l2Nodes.push(node);
+    }
+    if (node.level === 3 && node.isElectrical) {
+      elecL3Total += 1;
+      if (node.children.length > 0) elecL3WithChildren += 1;
+    }
+    for (const child of node.children) {
+      finalize(child);
+    }
+  };
+  for (const root of roots) {
+    finalize(root);
+  }
+
+  let sourceStyle: BomSourceStyle = 'hybrid';
+  if (elecL3Total > 0) {
+    const ratio = elecL3WithChildren / elecL3Total;
+    if (ratio >= 0.4) sourceStyle = 'vc-hierarchy';
+    else if (ratio < 0.2) sourceStyle = 'eplan-flat';
+  }
+
+  const l2Groups: L2GroupSummary[] = l2Nodes
+    .map((node) => {
+      let leafRowCount = 0;
+      let sNumberCount = 0;
+      const uniqueLeaves = new Set<string>();
+
+      const walkDesc = (n: BomTreeNode) => {
+        if (n.level >= 3) {
+          if (n.children.length === 0) {
+            leafRowCount += 1;
+            uniqueLeaves.add(n.component);
+          } else {
+            sNumberCount += 1;
+          }
+        }
+        for (const ch of n.children) walkDesc(ch);
+      };
+      walkDesc(node);
+
+      const info = getL2GroupInfo(node.component, node.description);
+      return {
+        code: node.component,
+        description: node.description,
+        l1Group: node.l1Group,
+        isElectrical: node.isElectrical,
+        location: info.location,
+        labelZh: info.labelZh,
+        directL3Count: node.children.length,
+        leafRowCount,
+        uniqueLeafCount: uniqueLeaves.size,
+        sNumberCount,
+      };
+    })
+    .sort((a, b) => compareL2Codes(a, b));
+
+  return {
+    meta: raw.meta,
+    rows: raw.rows,
+    tree: roots,
+    sourceStyle,
+    electricalRowCount,
+    mechanicalRowCount,
+    l2Groups,
+  };
+}
+
+interface ExtractedItem {
+  component: string;
+  originalComponent: string;
+  description: string;
+  size: string;
+  uom: string;
+  qty: number;
+  isKit: boolean;
+  occurrence: DiffOccurrence;
+  substituteApplied?: string;
+}
+
+function matchesScope(node: BomTreeNode, options: ComparisonOptions): boolean {
+  if (!node.l2Group) return false;
+  if (options.scope === 'electrical' && !node.isElectrical) return false;
+  if (options.scope === 'mechanical' && node.isElectrical) return false;
+  if (
+    options.selectedL2Groups.length > 0 &&
+    !options.selectedL2Groups.includes(node.l2Group)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function collectParentAssemblies(
+  roots: BomTreeNode[],
+  options: ComparisonOptions
+): Set<string> {
+  const parents = new Set<string>();
+  const walk = (node: BomTreeNode) => {
+    if (node.level >= 3 && node.children.length > 0 && matchesScope(node, options)) {
+      parents.add(node.component);
+    }
+    for (const ch of node.children) walk(ch);
+  };
+  for (const r of roots) walk(r);
+  return parents;
+}
+
+function buildSubstituteMap(
+  rules: SubstituteRule[],
+  enabled: boolean
+): Map<string, { target: string; note: string }> {
+  const map = new Map<string, { target: string; note: string }>();
+  if (!enabled) return map;
+  for (const r of rules) {
+    if (!r.enabled) continue;
+    const from = r.fromMaterial.trim();
+    const to = r.toMaterial.trim();
+    if (!from || !to || from === to) continue;
+    map.set(from, { target: to, note: `${from} -> ${to}` });
+  }
+  return map;
+}
+
+function extractItems(
+  roots: BomTreeNode[],
+  options: ComparisonOptions,
+  sharedKits: Set<string>,
+  subMap: Map<string, { target: string; note: string }>
+): ExtractedItem[] {
+  const out: ExtractedItem[] = [];
+
+  const emit = (node: BomTreeNode, isKit: boolean) => {
+    const sub = subMap.get(node.component);
+    const canonical = sub ? sub.target : node.component;
+    const parentSNumber =
+      node.ancestorPath.length > 0
+        ? node.ancestorPath[node.ancestorPath.length - 1]
+        : '';
+
+    out.push({
+      component: canonical,
+      originalComponent: node.component,
+      description: node.description,
+      size: node.size,
+      uom: node.uom,
+      qty: node.qty,
+      isKit,
+      substituteApplied: sub?.note,
+      occurrence: {
+        rowIndex: node.rowIndex,
+        level: node.level,
+        l1Group: node.l1Group,
+        l2Group: node.l2Group,
+        qty: node.qty,
+        uom: node.uom,
+        parentSNumber,
+        ancestorPath: node.ancestorPath,
+        originalComponent: node.component,
+      },
+    });
+  };
+
+  const walk = (node: BomTreeNode) => {
+    if (node.level >= 3 && matchesScope(node, options)) {
+      if (
+        options.mode === 'kit-aware' &&
+        node.children.length > 0 &&
+        sharedKits.has(node.component)
+      ) {
+        emit(node, true);
+        return;
+      }
+      if (node.children.length === 0) {
+        emit(node, false);
+        return;
+      }
+    }
+    for (const ch of node.children) {
+      walk(ch);
+    }
+  };
+
+  for (const r of roots) walk(r);
+  return out;
+}
+
+function groupMapsEqual(
+  a: Record<string, number>,
+  b: Record<string, number>
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!(k in b) || Math.abs(a[k] - b[k]) > EPS) return false;
+  }
+  return true;
+}
+
+function roundQty(v: number): number {
+  return Math.round(v * 10000) / 10000;
+}
+
+export function compareBoms(
+  bomA: ParsedBom,
+  bomB: ParsedBom,
+  options: ComparisonOptions
+): BomComparisonResult {
+  const parentsA = collectParentAssemblies(bomA.tree, options);
+  const parentsB = collectParentAssemblies(bomB.tree, options);
+  const sharedKitSet = new Set<string>();
+  for (const code of parentsA) {
+    if (parentsB.has(code)) sharedKitSet.add(code);
+  }
+  const sharedKitSNumbers = Array.from(sharedKitSet).sort();
+
+  const subMap = buildSubstituteMap(options.substitutes, options.applySubstitutes);
+  const itemsA = extractItems(bomA.tree, options, sharedKitSet, subMap);
+  const itemsB = extractItems(bomB.tree, options, sharedKitSet, subMap);
+
+  interface Bucket {
+    key: string;
+    component: string;
+    description: string;
+    size: string;
+    uom: string;
+    isKit: boolean;
+    groupKey: string;
+    qtyA: number;
+    qtyB: number;
+    groupsA: Record<string, number>;
+    groupsB: Record<string, number>;
+    occurrencesA: DiffOccurrence[];
+    occurrencesB: DiffOccurrence[];
+    substituteApplied?: string;
+  }
+
+  const buckets = new Map<string, Bucket>();
+
+  const ingest = (items: ExtractedItem[], side: 'A' | 'B') => {
+    for (const item of items) {
+      const key =
+        options.mode === 'group-leaf'
+          ? `${item.occurrence.l2Group}::${item.component}`
+          : item.component;
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = {
+          key,
+          component: item.component,
+          description: item.description,
+          size: item.size,
+          uom: item.uom,
+          isKit: item.isKit,
+          groupKey:
+            options.mode === 'group-leaf' ? item.occurrence.l2Group : '',
+          qtyA: 0,
+          qtyB: 0,
+          groupsA: {},
+          groupsB: {},
+          occurrencesA: [],
+          occurrencesB: [],
+          substituteApplied: item.substituteApplied,
+        };
+        buckets.set(key, bucket);
+      } else {
+        if (!bucket.description && item.description) bucket.description = item.description;
+        if (!bucket.size && item.size) bucket.size = item.size;
+        if (!bucket.uom && item.uom) bucket.uom = item.uom;
+        if (item.isKit) bucket.isKit = true;
+        if (item.substituteApplied && !bucket.substituteApplied) {
+          bucket.substituteApplied = item.substituteApplied;
+        }
+      }
+
+      if (side === 'A') {
+        bucket.qtyA = roundQty(bucket.qtyA + item.qty);
+        bucket.groupsA[item.occurrence.l2Group] = roundQty(
+          (bucket.groupsA[item.occurrence.l2Group] ?? 0) + item.qty
+        );
+        bucket.occurrencesA.push(item.occurrence);
+      } else {
+        bucket.qtyB = roundQty(bucket.qtyB + item.qty);
+        bucket.groupsB[item.occurrence.l2Group] = roundQty(
+          (bucket.groupsB[item.occurrence.l2Group] ?? 0) + item.qty
+        );
+        bucket.occurrencesB.push(item.occurrence);
+      }
+    }
+  };
+
+  ingest(itemsA, 'A');
+  ingest(itemsB, 'B');
+
+  const rows: DiffRow[] = [];
+  for (const b of buckets.values()) {
+    let status: DiffStatus;
+    if (b.occurrencesB.length === 0) {
+      status = 'only_a';
+    } else if (b.occurrencesA.length === 0) {
+      status = 'only_b';
+    } else if (Math.abs(b.qtyA - b.qtyB) > EPS) {
+      status = 'qty_diff';
+    } else if (
+      options.mode !== 'group-leaf' &&
+      !groupMapsEqual(b.groupsA, b.groupsB)
+    ) {
+      status = 'moved';
+    } else {
+      status = 'match';
+    }
+
+    const groupKey =
+      options.mode === 'group-leaf'
+        ? b.groupKey
+        : Array.from(
+            new Set([...Object.keys(b.groupsA), ...Object.keys(b.groupsB)])
+          )
+            .sort()
+            .join(', ');
+
+    rows.push({
+      key: b.key,
+      component: b.component,
+      description: b.description,
+      size: b.size,
+      uom: b.uom,
+      category: classifyMaterialCategory(b.description, b.uom),
+      isKit: b.isKit,
+      status,
+      qtyA: b.qtyA,
+      qtyB: b.qtyB,
+      delta: roundQty(b.qtyB - b.qtyA),
+      groupKey,
+      groupsA: b.groupsA,
+      groupsB: b.groupsB,
+      occurrencesA: b.occurrencesA,
+      occurrencesB: b.occurrencesB,
+      substituteApplied: b.substituteApplied,
+    });
+  }
+
+  rows.sort((a, b) => {
+    const sp = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
+    if (sp !== 0) return sp;
+    const coreA = a.category === 'core' ? 0 : 1;
+    const coreB = b.category === 'core' ? 0 : 1;
+    if (coreA !== coreB) return coreA - coreB;
+    const deltaDiff = Math.abs(b.delta) - Math.abs(a.delta);
+    if (Math.abs(deltaDiff) > EPS) return deltaDiff;
+    return a.component.localeCompare(b.component);
+  });
+
+  // Compute per-L2-group breakdown across all groups matching scope (ignoring selectedL2Groups so navigation stays complete)
+  const groupScopeOptions: ComparisonOptions = {
+    ...options,
+    selectedL2Groups: [],
+  };
+  const allItemsA = extractItems(bomA.tree, groupScopeOptions, sharedKitSet, subMap);
+  const allItemsB = extractItems(bomB.tree, groupScopeOptions, sharedKitSet, subMap);
+
+  const l2MetaMap = new Map<string, { isElectrical: boolean; desc: string }>();
+  for (const g of [...bomA.l2Groups, ...bomB.l2Groups]) {
+    if (options.scope === 'electrical' && !g.isElectrical) continue;
+    if (options.scope === 'mechanical' && g.isElectrical) continue;
+    if (!l2MetaMap.has(g.code)) {
+      l2MetaMap.set(g.code, { isElectrical: g.isElectrical, desc: g.description });
+    }
+  }
+
+  const grpSummaryA = new Map(bomA.l2Groups.map((g) => [g.code, g]));
+  const grpSummaryB = new Map(bomB.l2Groups.map((g) => [g.code, g]));
+
+  const groupSummaries: GroupComparisonSummary[] = Array.from(l2MetaMap.entries())
+    .sort(([codeA, metaA], [codeB, metaB]) =>
+      compareL2Codes(
+        { code: codeA, isElectrical: metaA.isElectrical },
+        { code: codeB, isElectrical: metaB.isElectrical }
+      )
+    )
+    .map(([code, meta]) => {
+      const info = getL2GroupInfo(code, meta.desc);
+      const mapA = new Map<string, number>();
+      const mapB = new Map<string, number>();
+      let leafRowsA = 0;
+      let leafRowsB = 0;
+
+      for (const it of allItemsA) {
+        if (it.occurrence.l2Group === code) {
+          leafRowsA += 1;
+          mapA.set(it.component, roundQty((mapA.get(it.component) ?? 0) + it.qty));
+        }
+      }
+      for (const it of allItemsB) {
+        if (it.occurrence.l2Group === code) {
+          leafRowsB += 1;
+          mapB.set(it.component, roundQty((mapB.get(it.component) ?? 0) + it.qty));
+        }
+      }
+
+      const allCodes = new Set([...mapA.keys(), ...mapB.keys()]);
+      let exactMatchCount = 0;
+      let diffCount = 0;
+      let onlyACount = 0;
+      let onlyBCount = 0;
+
+      for (const c of allCodes) {
+        const qa = mapA.get(c);
+        const qb = mapB.get(c);
+        if (qa !== undefined && qb === undefined) onlyACount += 1;
+        else if (qa === undefined && qb !== undefined) onlyBCount += 1;
+        else if (qa !== undefined && qb !== undefined) {
+          if (Math.abs(qa - qb) <= EPS) exactMatchCount += 1;
+          else diffCount += 1;
+        }
+      }
+
+      return {
+        code,
+        location: info.location,
+        labelZh: info.labelZh,
+        leafRowsA,
+        leafRowsB,
+        uniqueA: mapA.size,
+        uniqueB: mapB.size,
+        sNumbersA: grpSummaryA.get(code)?.sNumberCount ?? 0,
+        sNumbersB: grpSummaryB.get(code)?.sNumberCount ?? 0,
+        exactMatchCount,
+        diffCount,
+        onlyACount,
+        onlyBCount,
+      };
+    });
+
+  let matchCount = 0;
+  let movedCount = 0;
+  let qtyDiffCount = 0;
+  let onlyACount = 0;
+  let onlyBCount = 0;
+  let coreDiffCount = 0;
+
+  for (const r of rows) {
+    if (r.status === 'match') matchCount += 1;
+    else if (r.status === 'moved') movedCount += 1;
+    else if (r.status === 'qty_diff') qtyDiffCount += 1;
+    else if (r.status === 'only_a') onlyACount += 1;
+    else if (r.status === 'only_b') onlyBCount += 1;
+
+    if (
+      r.category === 'core' &&
+      (r.status === 'qty_diff' || r.status === 'only_a' || r.status === 'only_b')
+    ) {
+      coreDiffCount += 1;
+    }
+  }
+
+  const totalUnique = rows.length;
+  const matchRate =
+    totalUnique > 0
+      ? Math.round(((matchCount + movedCount) / totalUnique) * 1000) / 10
+      : 100;
+
+  return {
+    options,
+    metaA: bomA.meta,
+    metaB: bomB.meta,
+    sourceStyleA: bomA.sourceStyle,
+    sourceStyleB: bomB.sourceStyle,
+    summary: {
+      totalUnique,
+      matchCount,
+      movedCount,
+      qtyDiffCount,
+      onlyACount,
+      onlyBCount,
+      coreDiffCount,
+      matchRate,
+      leafRowsA: itemsA.length,
+      leafRowsB: itemsB.length,
+    },
+    groupSummaries,
+    rows,
+    sharedKitSNumbers,
+  };
+}
+
+export function crossCheckVcList(
+  vc: VcChecklistData,
+  bomA: ParsedBom,
+  bomB: ParsedBom
+): VcCrossCheckSummary {
+  const collectL3Qty = (bom: ParsedBom): Map<string, number> => {
+    const map = new Map<string, number>();
+    const walk = (node: BomTreeNode) => {
+      if (node.level === 3 && node.isElectrical) {
+        map.set(node.component, roundQty((map.get(node.component) ?? 0) + node.qty));
+      }
+      for (const ch of node.children) walk(ch);
+    };
+    for (const r of bom.tree) walk(r);
+    return map;
+  };
+
+  const mapA = collectL3Qty(bomA);
+  const mapB = collectL3Qty(bomB);
+
+  let selectedCount = 0;
+  let matchedInBomA = 0;
+  let missingInBomA = 0;
+  let extraUnselectedInBomA = 0;
+
+  const rows: VcCrossCheckRow[] = vc.items.map((vcItem) => {
+    const qtyA = mapA.get(vcItem.sNumber) ?? 0;
+    const qtyB = mapB.get(vcItem.sNumber) ?? 0;
+    const inBomA = mapA.has(vcItem.sNumber);
+    const inBomB = mapB.has(vcItem.sNumber);
+
+    let status: VcCrossCheckRow['status'];
+    if (vcItem.selected) {
+      selectedCount += 1;
+      if (inBomA) {
+        matchedInBomA += 1;
+        status = 'ok';
+      } else {
+        missingInBomA += 1;
+        status = 'missing_in_a';
+      }
+    } else if (inBomA) {
+      extraUnselectedInBomA += 1;
+      status = 'extra_unselected_in_a';
+    } else {
+      status = 'unselected';
+    }
+
+    return {
+      vcItem,
+      inBomA,
+      inBomB,
+      qtyA,
+      qtyB,
+      status,
+    };
+  });
+
+  return {
+    totalVcItems: vc.items.length,
+    selectedCount,
+    matchedInBomA,
+    missingInBomA,
+    extraUnselectedInBomA,
+    rows,
+  };
+}

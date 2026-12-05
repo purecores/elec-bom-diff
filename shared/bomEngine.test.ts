@@ -1,0 +1,123 @@
+import { describe, expect, it } from 'vitest';
+import sampleDataJson from './sampleData.json';
+import {
+  classifyMaterialCategory,
+  compareBoms,
+  crossCheckVcList,
+  parseBomDataset,
+} from './bomEngine';
+import type { ComparisonOptions, SampleBundle } from './types';
+
+const sampleData = sampleDataJson as SampleBundle;
+
+const defaultOptions: ComparisonOptions = {
+  scope: 'electrical',
+  mode: 'global-leaf',
+  applySubstitutes: false,
+  substitutes: sampleData.vcList.substitutes,
+  selectedL2Groups: [],
+};
+
+describe('Electrical BOM Engine (RS-I C4 CONTROL ground truth)', () => {
+  const bomA = parseBomDataset(sampleData.bomA);
+  const bomB = parseBomDataset(sampleData.bomB);
+
+  it('detects VC hierarchy style on 20557599 and EPLAN flat style on 20577407', () => {
+    expect(bomA.sourceStyle).toBe('vc-hierarchy');
+    expect(bomB.sourceStyle).toBe('eplan-flat');
+
+    const elecGroupsA = bomA.l2Groups.filter((g) => g.isElectrical).map((g) => g.code);
+    const elecGroupsB = bomB.l2Groups.filter((g) => g.isElectrical).map((g) => g.code);
+    expect(elecGroupsA).toEqual([
+      'E031RS0001',
+      'I031RS0001',
+      'E_0451X',
+      'E_0441X',
+      'E_0471X',
+      'E_0472X',
+      'E_0473X',
+      'E031RS00LP',
+    ]);
+    expect(elecGroupsB).toEqual(elecGroupsA);
+  });
+
+  it('produces exact global leaf diff statistics using SAP exploded quantities', () => {
+    const result = compareBoms(bomA, bomB, defaultOptions);
+
+    expect(result.summary.totalUnique).toBe(170);
+    expect(result.summary.matchCount).toBe(81);
+    expect(result.summary.movedCount).toBe(38);
+    expect(result.summary.qtyDiffCount).toBe(33);
+    expect(result.summary.onlyACount).toBe(8);
+    expect(result.summary.onlyBCount).toBe(10);
+
+    // Operating box panel difference between 20557599 and 20577407
+    const panelRow = result.rows.find((r) => r.component === '851165876');
+    expect(panelRow).toBeDefined();
+    expect(panelRow?.status).toBe('only_a');
+    expect(panelRow?.category).toBe('core');
+    expect(panelRow?.qtyA).toBe(1);
+    expect(panelRow?.qtyB).toBe(0);
+
+    // PLC 8DO module difference
+    const plcModule = result.rows.find((r) => r.component === '851159383');
+    expect(plcModule).toBeDefined();
+    expect(plcModule?.status).toBe('qty_diff');
+    expect(plcModule?.category).toBe('core');
+    expect(plcModule?.qtyA).toBe(5);
+    expect(plcModule?.qtyB).toBe(4);
+  });
+
+  it('keeps shared assembly kits intact in kit-aware mode', () => {
+    const result = compareBoms(bomA, bomB, {
+      ...defaultOptions,
+      mode: 'kit-aware',
+    });
+
+    expect(result.sharedKitSNumbers).toContain('111537716');
+    expect(result.sharedKitSNumbers).toContain('851054228');
+
+    const relayKit = result.rows.find((r) => r.component === '111537716');
+    expect(relayKit).toBeDefined();
+    expect(relayKit?.isKit).toBe(true);
+    expect(relayKit?.qtyA).toBe(12);
+    expect(relayKit?.qtyB).toBe(12);
+
+    const switchKit = result.rows.find((r) => r.component === '851054228');
+    expect(switchKit).toBeDefined();
+    expect(switchKit?.isKit).toBe(true);
+    expect(switchKit?.qtyA).toBe(10);
+    expect(switchKit?.qtyB).toBe(10);
+  });
+
+  it('compares independently per L2 group in group-leaf mode', () => {
+    const result = compareBoms(bomA, bomB, {
+      ...defaultOptions,
+      mode: 'group-leaf',
+    });
+
+    const terminalRows = result.rows.filter((r) => r.component === '166325830');
+    expect(terminalRows.length).toBeGreaterThanOrEqual(3);
+    expect(terminalRows.map((r) => r.groupKey).sort()).toEqual([
+      'E_0441X',
+      'E_0451X',
+      'E_0471X',
+    ]);
+  });
+
+  it('cross-checks VC checklist S-numbers against BOM A', () => {
+    const vcCheck = crossCheckVcList(sampleData.vcList, bomA, bomB);
+    expect(vcCheck.totalVcItems).toBe(128);
+    expect(vcCheck.selectedCount).toBe(33);
+    expect(vcCheck.matchedInBomA).toBeGreaterThanOrEqual(32);
+  });
+
+  it('classifies material categories accurately', () => {
+    expect(classifyMaterialCategory('CONTROL PANEL B550/H760/T4', 'PC')).toBe('core');
+    expect(classifyMaterialCategory('MODULE 8DO', 'PC')).toBe('core');
+    expect(classifyMaterialCategory('TERMINAL 2,5MM2', 'PC')).toBe('terminal');
+    expect(classifyMaterialCategory('CABLE 5X0,75MM²; CE', 'M')).toBe('cable');
+    expect(classifyMaterialCategory('END SLEEVE FOR STRANDS 1,5MM²', 'PC')).toBe('consumable');
+    expect(classifyMaterialCategory('DUMMY PLUG', 'PC')).toBe('consumable');
+  });
+});
