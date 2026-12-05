@@ -202,3 +202,59 @@ export interface VcCrossCheckSummary {
   extraUnselectedInBomA: number;
   rows: VcCrossCheckRow[];
 }
+
+export type NodeConflictState =
+  | 'match'
+  | 'moved'
+  | 'qty_diff'
+  | 'only_self'
+  | 'group_parent';
+
+export interface AnnotatedBomNode extends BomTreeNode {
+  canonicalComponent: string;
+  conflictState: NodeConflictState;
+  /** Counterpart total qty (same L2 group in group-leaf mode, or whole-scope in global/kit mode) */
+  counterpartQty: number;
+  /** Own-side aggregated qty for this component */
+  selfTotalQty: number;
+  /** Exact delta = right - left (or counterpart - self) */
+  qtyDelta: number;
+  /** Counterpart L2 groups where this component appears (useful when moved across groups) */
+  counterpartGroups: Record<string, number>;
+  /** Count of descendant leaf/kit nodes with hard conflicts (only_self or qty_diff) */
+  subtreeConflictCount: number;
+  /** Count of descendant leaf/kit nodes that are moved (same total qty, different L2 group) */
+  subtreeMovedCount: number;
+  /** Total leaf nodes inside subtree */
+  subtreeLeafCount: number;
+  /** Substitute rule label if normalized */
+  substituteApplied?: string;
+  children: AnnotatedBomNode[];
+}
+
+export interface AlignedL2Section {
+  key: string;
+  l1Group: string;
+  l2Code: string;
+  labelZh: string;
+  location: string;
+  isElectrical: boolean;
+  nodeA: AnnotatedBomNode | null;
+  nodeB: AnnotatedBomNode | null;
+  conflictCountA: number;
+  conflictCountB: number;
+  movedCountA: number;
+  movedCountB: number;
+  totalRowsA: number;
+  totalRowsB: number;
+}
+
+export interface AlignedHierarchyDiffResult {
+  sections: AlignedL2Section[];
+  totalConflictsA: number;
+  totalConflictsB: number;
+  totalMovedA: number;
+  totalMovedB: number;
+  maxLevel: number;
+}
+

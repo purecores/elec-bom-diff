@@ -4,6 +4,9 @@ import {
   RS_GROUP_ORDER,
 } from './l2Catalog';
 import type {
+  AlignedHierarchyDiffResult,
+  AlignedL2Section,
+  AnnotatedBomNode,
   BomComparisonResult,
   BomSourceStyle,
   BomTreeNode,
@@ -14,6 +17,7 @@ import type {
   GroupComparisonSummary,
   L2GroupSummary,
   MaterialCategory,
+  NodeConflictState,
   ParsedBom,
   RawBomDataset,
   SubstituteRule,
@@ -754,5 +758,228 @@ export function crossCheckVcList(
     missingInBomA,
     extraUnselectedInBomA,
     rows,
+  };
+}
+
+export function buildAlignedHierarchyDiff(
+  bomA: ParsedBom,
+  bomB: ParsedBom,
+  options: ComparisonOptions
+): AlignedHierarchyDiffResult {
+  const comparison = compareBoms(bomA, bomB, options);
+  const diffByKey = new Map<string, DiffRow>();
+  for (const r of comparison.rows) {
+    diffByKey.set(r.key, r);
+  }
+  const sharedKitSet = new Set(comparison.sharedKitSNumbers);
+  const subMap = buildSubstituteMap(options.substitutes, options.applySubstitutes);
+
+  let maxLevel = 2;
+
+  const annotateTree = (
+    node: BomTreeNode,
+    side: 'A' | 'B',
+    insideEvaluatedKit = false
+  ): AnnotatedBomNode => {
+    if (node.level > maxLevel) maxLevel = node.level;
+
+    const sub = subMap.get(node.component);
+    const canonical = sub ? sub.target : node.component;
+    const isEvaluatedKit =
+      !insideEvaluatedKit &&
+      options.mode === 'kit-aware' &&
+      node.level >= 3 &&
+      node.children.length > 0 &&
+      sharedKitSet.has(node.component);
+
+    const children = node.children.map((ch) =>
+      annotateTree(ch, side, insideEvaluatedKit || isEvaluatedKit)
+    );
+
+    const isLeaf = node.level >= 3 && node.children.length === 0;
+    const shouldLookupDiff = isEvaluatedKit || (isLeaf && !insideEvaluatedKit);
+
+    let conflictState: NodeConflictState = 'group_parent';
+    let selfTotalQty = node.qty;
+    let counterpartQty = 0;
+    let qtyDelta = 0;
+    let counterpartGroups: Record<string, number> = {};
+    let substituteApplied = sub?.note;
+
+    if (shouldLookupDiff) {
+      const lookupKey =
+        options.mode === 'group-leaf'
+          ? `${node.l2Group}::${canonical}`
+          : canonical;
+      const diffRow = diffByKey.get(lookupKey);
+      if (diffRow) {
+        selfTotalQty = side === 'A' ? diffRow.qtyA : diffRow.qtyB;
+        counterpartQty = side === 'A' ? diffRow.qtyB : diffRow.qtyA;
+        qtyDelta = roundQty(counterpartQty - selfTotalQty);
+        counterpartGroups = side === 'A' ? diffRow.groupsB : diffRow.groupsA;
+        if (diffRow.substituteApplied) {
+          substituteApplied = diffRow.substituteApplied;
+        }
+
+        if (
+          (side === 'A' && diffRow.status === 'only_a') ||
+          (side === 'B' && diffRow.status === 'only_b')
+        ) {
+          conflictState = 'only_self';
+        } else if (diffRow.status === 'qty_diff') {
+          conflictState = 'qty_diff';
+        } else if (diffRow.status === 'moved') {
+          conflictState = 'moved';
+        } else {
+          conflictState = 'match';
+        }
+      } else {
+        conflictState = 'match';
+      }
+    } else if (insideEvaluatedKit) {
+      // Children under a shared kit inherit neutral display so they stay visible without double-counting
+      conflictState = 'match';
+      selfTotalQty = node.qty;
+      counterpartQty = node.qty;
+    }
+
+    let subtreeConflictCount = 0;
+    let subtreeMovedCount = 0;
+    let subtreeLeafCount = 0;
+
+    if (isEvaluatedKit) {
+      subtreeLeafCount = 1;
+      if (conflictState === 'only_self' || conflictState === 'qty_diff') {
+        subtreeConflictCount = 1;
+      } else if (conflictState === 'moved') {
+        subtreeMovedCount = 1;
+      }
+    } else if (isLeaf) {
+      if (!insideEvaluatedKit) {
+        subtreeLeafCount = 1;
+        if (conflictState === 'only_self' || conflictState === 'qty_diff') {
+          subtreeConflictCount = 1;
+        } else if (conflictState === 'moved') {
+          subtreeMovedCount = 1;
+        }
+      }
+    } else {
+      for (const ch of children) {
+        subtreeConflictCount += ch.subtreeConflictCount;
+        subtreeMovedCount += ch.subtreeMovedCount;
+        subtreeLeafCount += ch.subtreeLeafCount;
+      }
+    }
+
+    return {
+      ...node,
+      canonicalComponent: canonical,
+      conflictState,
+      counterpartQty,
+      selfTotalQty,
+      qtyDelta,
+      counterpartGroups,
+      subtreeConflictCount,
+      subtreeMovedCount,
+      subtreeLeafCount,
+      substituteApplied,
+      children,
+    };
+  };
+
+  const countTreeRows = (node: AnnotatedBomNode | null): number => {
+    if (!node) return 0;
+    let count = 1;
+    for (const ch of node.children) count += countTreeRows(ch);
+    return count;
+  };
+
+  const collectL2Nodes = (bom: ParsedBom): Map<string, BomTreeNode> => {
+    const map = new Map<string, BomTreeNode>();
+    const walk = (n: BomTreeNode) => {
+      if (n.level === 2) {
+        const scopeOk =
+          options.scope === 'all' ||
+          (options.scope === 'electrical' && n.isElectrical) ||
+          (options.scope === 'mechanical' && !n.isElectrical);
+        const groupOk =
+          options.selectedL2Groups.length === 0 ||
+          options.selectedL2Groups.includes(n.component);
+        if (scopeOk && groupOk) {
+          // Handle rare duplicate L2 code by disambiguating key with index
+          const key = map.has(n.component) ? `${n.component}#${n.rowIndex}` : n.component;
+          map.set(key, n);
+        }
+        return;
+      }
+      for (const ch of n.children) walk(ch);
+    };
+    for (const r of bom.tree) walk(r);
+    return map;
+  };
+
+  const l2MapA = collectL2Nodes(bomA);
+  const l2MapB = collectL2Nodes(bomB);
+
+  // Preserve original Excel order while prioritizing RS_GROUP_ORDER for electrical groups
+  const allKeys = Array.from(new Set([...l2MapA.keys(), ...l2MapB.keys()]));
+  allKeys.sort((ka, kb) => {
+    const na = l2MapA.get(ka) ?? l2MapB.get(ka)!;
+    const nb = l2MapA.get(kb) ?? l2MapB.get(kb)!;
+    const wa = l2SortWeight(na.component, na.isElectrical);
+    const wb = l2SortWeight(nb.component, nb.isElectrical);
+    if (wa[0] !== wb[0]) return wa[0] - wb[0];
+    if (wa[1] !== wb[1]) return wa[1] - wb[1];
+    return na.rowIndex - nb.rowIndex;
+  });
+
+  let totalConflictsA = 0;
+  let totalConflictsB = 0;
+  let totalMovedA = 0;
+  let totalMovedB = 0;
+
+  const sections: AlignedL2Section[] = allKeys.map((key) => {
+    const rawA = l2MapA.get(key) ?? null;
+    const rawB = l2MapB.get(key) ?? null;
+    const nodeA = rawA ? annotateTree(rawA, 'A') : null;
+    const nodeB = rawB ? annotateTree(rawB, 'B') : null;
+    const refNode = (rawA ?? rawB)!;
+    const info = getL2GroupInfo(refNode.component, refNode.description);
+
+    const conflictCountA = nodeA?.subtreeConflictCount ?? 0;
+    const conflictCountB = nodeB?.subtreeConflictCount ?? 0;
+    const movedCountA = nodeA?.subtreeMovedCount ?? 0;
+    const movedCountB = nodeB?.subtreeMovedCount ?? 0;
+
+    totalConflictsA += conflictCountA;
+    totalConflictsB += conflictCountB;
+    totalMovedA += movedCountA;
+    totalMovedB += movedCountB;
+
+    return {
+      key,
+      l1Group: refNode.l1Group,
+      l2Code: refNode.component,
+      labelZh: info.labelZh,
+      location: info.location,
+      isElectrical: refNode.isElectrical,
+      nodeA,
+      nodeB,
+      conflictCountA,
+      conflictCountB,
+      movedCountA,
+      movedCountB,
+      totalRowsA: countTreeRows(nodeA),
+      totalRowsB: countTreeRows(nodeB),
+    };
+  });
+
+  return {
+    sections,
+    totalConflictsA,
+    totalConflictsB,
+    totalMovedA,
+    totalMovedB,
+    maxLevel,
   };
 }

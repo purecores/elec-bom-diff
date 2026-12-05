@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import sampleDataJson from './sampleData.json';
 import {
+  buildAlignedHierarchyDiff,
   classifyMaterialCategory,
   compareBoms,
   crossCheckVcList,
@@ -119,5 +120,32 @@ describe('Electrical BOM Engine (RS-I C4 CONTROL ground truth)', () => {
     expect(classifyMaterialCategory('CABLE 5X0,75MM²; CE', 'M')).toBe('cable');
     expect(classifyMaterialCategory('END SLEEVE FOR STRANDS 1,5MM²', 'PC')).toBe('consumable');
     expect(classifyMaterialCategory('DUMMY PLUG', 'PC')).toBe('consumable');
+  });
+
+  it('builds aligned original-Excel hierarchy diff with parent conflict rollups', () => {
+    const hierarchy = buildAlignedHierarchyDiff(bomA, bomB, defaultOptions);
+    expect(hierarchy.sections.length).toBe(8);
+    expect(hierarchy.sections.map((s) => s.l2Code)).toEqual([
+      'E031RS0001',
+      'I031RS0001',
+      'E_0451X',
+      'E_0441X',
+      'E_0471X',
+      'E_0472X',
+      'E_0473X',
+      'E031RS00LP',
+    ]);
+
+    // Check E_0471X parent S-number 851165309 bubbles up the CONTROL PANEL 851165876 conflict
+    const sec471 = hierarchy.sections.find((s) => s.l2Code === 'E_0471X');
+    expect(sec471?.nodeA).not.toBeNull();
+    expect(sec471?.nodeB).not.toBeNull();
+    const plateGroup = sec471?.nodeA?.children.find((c) => c.component === '851165309');
+    expect(plateGroup).toBeDefined();
+    expect(plateGroup?.subtreeConflictCount).toBe(2); // 851165876 (CONTROL PANEL) + 851054242 (DUMMY PLUG)
+    const panelLeaf = plateGroup?.children.find((c) => c.component === '851165876');
+    expect(panelLeaf?.conflictState).toBe('only_self');
+    expect(panelLeaf?.selfTotalQty).toBe(1);
+    expect(panelLeaf?.counterpartQty).toBe(0);
   });
 });

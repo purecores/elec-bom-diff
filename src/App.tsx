@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
-  FileSpreadsheet,
   GitCompareArrows,
   Layers,
   ListChecks,
+  Network,
   Search,
-  Upload,
 } from 'lucide-react';
 import sampleBundleJson from '../shared/sampleData.json';
 import {
+  buildAlignedHierarchyDiff,
   compareBoms,
   crossCheckVcList,
   parseBomDataset,
@@ -27,36 +27,31 @@ import type {
   VcChecklistData,
 } from '../shared/types';
 import { exportDiffToWorkbook } from './utils/excelParser';
+import { BomDropBar } from './components/BomDropBar';
+import { HierarchyDiffView } from './components/HierarchyDiffView';
 import { DiffTable } from './components/DiffTable';
 import { TraceDrawer } from './components/TraceDrawer';
 import { GroupMatrixView } from './components/GroupMatrixView';
-import { TreeExplorerView } from './components/TreeExplorerView';
 import { VcChecklistView } from './components/VcChecklistView';
-import { UploadDialog } from './components/UploadDialog';
 
 const initialSamples = sampleBundleJson as SampleBundle;
 
-type WorkspaceTab = 'diff' | 'groups' | 'tree' | 'vc';
+type WorkspaceTab = 'hierarchy' | 'diff' | 'groups' | 'vc';
 
 const TABS: { id: WorkspaceTab; label: string }[] = [
-  { id: 'diff', label: '物料差异矩阵' },
-  { id: 'groups', label: '2 层级组与 Location' },
-  { id: 'tree', label: 'SAP 层级树对照' },
+  { id: 'hierarchy', label: '原表层级对比' },
+  { id: 'diff', label: '汇总差异清单' },
+  { id: 'groups', label: '2 层级组统计' },
   { id: 'vc', label: 'VC 选配与 1:1 替换' },
 ];
-
-function sourceStyleLabel(style: 'vc-hierarchy' | 'eplan-flat' | 'hybrid'): string {
-  if (style === 'vc-hierarchy') return 'VC 选配 S 号结构';
-  if (style === 'eplan-flat') return 'EPLAN P8 导入结构';
-  return '混合层级结构';
-}
 
 export default function App() {
   const [rawA, setRawA] = useState<RawBomDataset>(initialSamples.bomA);
   const [rawB, setRawB] = useState<RawBomDataset>(initialSamples.bomB);
   const [vcList, setVcList] = useState<VcChecklistData | null>(initialSamples.vcList);
+  const [isUsingSample, setIsUsingSample] = useState(true);
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('diff');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('hierarchy');
   const [scope, setScope] = useState<ComparisonScope>('electrical');
   const [mode, setMode] = useState<ComparisonMode>('global-leaf');
   const [applySubstitutes, setApplySubstitutes] = useState(false);
@@ -64,25 +59,23 @@ export default function App() {
     initialSamples.vcList.substitutes
   );
 
-  // Table filters
+  // Summary table filters
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'diffs' | DiffStatus>('diffs');
   const [categoryFilter, setCategoryFilter] = useState<'all' | MaterialCategory>('all');
   const [selectedGroup, setSelectedGroup] = useState<string>('all');
 
-  // Dialog states
+  // Trace drawer dialog state
   const [selectedRow, setSelectedRow] = useState<DiffRow | null>(null);
-  const [uploadOpen, setUploadOpen] = useState(false);
   const [workerStatus, setWorkerStatus] = useState<string | null>(null);
 
   const tabRefs = useRef<Record<WorkspaceTab, HTMLButtonElement | null>>({
+    hierarchy: null,
     diff: null,
     groups: null,
-    tree: null,
     vc: null,
   });
 
-  // Probe Cloudflare Worker API health silently for status display
   useEffect(() => {
     let active = true;
     fetch('/api/health')
@@ -107,16 +100,29 @@ export default function App() {
   const parsedA = useMemo(() => parseBomDataset(rawA), [rawA]);
   const parsedB = useMemo(() => parseBomDataset(rawB), [rawB]);
 
+  const compareOptions = useMemo(
+    () => ({
+      scope,
+      mode,
+      applySubstitutes,
+      substitutes,
+      selectedL2Groups: selectedGroup === 'all' ? [] : [selectedGroup],
+    }),
+    [scope, mode, applySubstitutes, substitutes, selectedGroup]
+  );
+
   const comparison = useMemo(
+    () => compareBoms(parsedA, parsedB, compareOptions),
+    [parsedA, parsedB, compareOptions]
+  );
+
+  const hierarchy = useMemo(
     () =>
-      compareBoms(parsedA, parsedB, {
-        scope,
-        mode,
-        applySubstitutes,
-        substitutes,
-        selectedL2Groups: selectedGroup === 'all' ? [] : [selectedGroup],
+      buildAlignedHierarchyDiff(parsedA, parsedB, {
+        ...compareOptions,
+        selectedL2Groups: [],
       }),
-    [parsedA, parsedB, scope, mode, applySubstitutes, substitutes, selectedGroup]
+    [parsedA, parsedB, compareOptions]
   );
 
   const vcCheck = useMemo(() => {
@@ -124,7 +130,6 @@ export default function App() {
     return crossCheckVcList(vcList, parsedA, parsedB);
   }, [vcList, parsedA, parsedB]);
 
-  // All available L2 groups for current scope dropdown
   const availableGroups = useMemo(() => {
     const map = new Map<string, string>();
     for (const g of comparison.groupSummaries) {
@@ -219,7 +224,16 @@ export default function App() {
     const lines = [
       headers.join(','),
       ...comparison.rows.map((r) =>
-        [r.status, r.category, r.component, `"${r.description.replace(/"/g, '""')}"`, r.uom, r.qtyA, r.qtyB, r.delta].join(',')
+        [
+          r.status,
+          r.category,
+          r.component,
+          `"${r.description.replace(/"/g, '""')}"`,
+          r.uom,
+          r.qtyA,
+          r.qtyB,
+          r.delta,
+        ].join(',')
       ),
     ];
     const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
@@ -260,11 +274,18 @@ export default function App() {
     setSelectedGroup('all');
   };
 
+  const handleSwapBoms = () => {
+    setRawA(rawB);
+    setRawB(rawA);
+    setSelectedRow(null);
+  };
+
   const handleResetSamples = () => {
     setRawA(initialSamples.bomA);
     setRawB(initialSamples.bomB);
     setVcList(initialSamples.vcList);
     setSubstitutes(initialSamples.vcList.substitutes);
+    setIsUsingSample(true);
     setSelectedGroup('all');
     setCategoryFilter('all');
     setStatusFilter('diffs');
@@ -272,9 +293,9 @@ export default function App() {
 
   return (
     <div className="min-h-dvh flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Compact single-line engineering masthead */}
+      {/* Compact single-line masthead */}
       <header className="sticky top-0 z-10 bg-[var(--bg-surface)] border-b border-[var(--border-subtle)]">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+        <div className="max-w-[1520px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <svg
               width="24"
@@ -293,23 +314,21 @@ export default function App() {
               />
               <circle cx="17.5" cy="12" r="2" fill="#38BDF8" />
             </svg>
-            <span className="text-[18px] font-bold tracking-[-0.02em] text-[var(--text-primary)] truncate">
+            <h1 className="text-[18px] font-bold tracking-[-0.02em] text-[var(--text-primary)] m-0 truncate">
               ElecBOM Diff Studio
-            </span>
+            </h1>
             <span className="hidden md:inline text-[14px] text-[var(--text-muted)] border-l border-[var(--border-subtle)] pl-3 truncate">
-              {parsedA.meta.machineDesc || '自动化产线电气 BOM 对比'}
+              原表层级电气 BOM 对比工作台
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
-              onClick={() => setUploadOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[14px] font-medium text-[var(--text-primary)] bg-[var(--bg-surface)] hover:bg-[var(--bg-recessed)] border border-[var(--border-strong)] rounded-[6px] cursor-pointer transition-colors duration-150"
+              onClick={() => void handleExportCsv()}
+              className="hidden sm:inline text-[13px] font-medium text-[var(--accent)] hover:underline bg-transparent border-0 p-0 cursor-pointer"
             >
-              <Upload size={15} aria-hidden="true" />
-              <span className="hidden sm:inline">导入 BOM / VC</span>
-              <span className="sm:hidden">导入</span>
+              导出 CSV
             </button>
             <button
               type="button"
@@ -324,77 +343,67 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
-        {/* Order context strip & summary metrics (clean architectural hairline grid, no nested cards) */}
+      <main className="flex-1 max-w-[1520px] w-full mx-auto px-4 sm:px-6 py-4 space-y-4">
+        {/* Always-visible Excel Drag & Drop Selector for ANY two BOM spreadsheets */}
+        <BomDropBar
+          bomA={parsedA}
+          bomB={parsedB}
+          vcList={vcList}
+          isUsingSample={isUsingSample}
+          onLoadBomA={(d) => {
+            setRawA(d);
+            setIsUsingSample(false);
+          }}
+          onLoadBomB={(d) => {
+            setRawB(d);
+            setIsUsingSample(false);
+          }}
+          onLoadVc={(vc) => {
+            setVcList(vc);
+            if (vc.substitutes.length > 0) {
+              setSubstitutes(vc.substitutes);
+            }
+          }}
+          onSwapBoms={handleSwapBoms}
+          onResetSamples={handleResetSamples}
+        />
+
+        {/* Compact hairline-divided KPI strip */}
         <section
-          aria-labelledby="workspace-heading"
+          aria-label="BOM 对比统计概览"
           className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-[6px] overflow-hidden"
         >
-          <div className="px-4 sm:px-5 py-3.5 border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1
-                id="workspace-heading"
-                className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--text-primary)] m-0"
-              >
-                {parsedA.meta.machineDesc || '电气 BOM 差异分析'} ({orderLabelA} vs {orderLabelB})
-              </h1>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1 text-[13px] text-[var(--text-secondary)]">
-                <span>
-                  BOM A: <strong className="font-code text-[var(--text-primary)]">{orderLabelA}</strong> ({sourceStyleLabel(parsedA.sourceStyle)}，{comparison.summary.leafRowsA} 叶子行)
-                </span>
-                <span>
-                  BOM B: <strong className="font-code text-[var(--text-primary)]">{orderLabelB}</strong> ({sourceStyleLabel(parsedB.sourceStyle)}，{comparison.summary.leafRowsB} 叶子行)
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3 text-[13px] text-[var(--text-muted)]">
-              <button
-                type="button"
-                onClick={() => void handleExportCsv()}
-                className="text-[var(--accent)] hover:underline bg-transparent border-0 p-0 cursor-pointer font-medium"
-              >
-                导出 CSV (Worker)
-              </button>
-              {workerStatus && (
-                <span className="border-l border-[var(--border-subtle)] pl-3">
-                  {workerStatus}
-                </span>
-              )}
-            </div>
-          </div>
-
           <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)] m-0">
-            <div className="px-4 py-3">
-              <dt className="text-[13px] text-[var(--text-muted)]">唯一物料总数</dt>
-              <dd className="m-0 mt-0.5 text-[20px] font-semibold tabular-nums text-[var(--text-primary)]">
+            <div className="px-4 py-2.5">
+              <dt className="text-[13px] text-[var(--text-muted)]">唯一底层物料</dt>
+              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--text-primary)]">
                 {comparison.summary.totalUnique}
               </dd>
             </div>
-            <div className="px-4 py-3">
+            <div className="px-4 py-2.5">
               <dt className="text-[13px] text-[var(--text-muted)]">总量一致率</dt>
-              <dd className="m-0 mt-0.5 text-[20px] font-semibold tabular-nums text-[var(--status-only-b)]">
+              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--status-only-b)]">
                 {comparison.summary.matchRate.toFixed(1)}%
               </dd>
             </div>
-            <div className="px-4 py-3">
+            <div className="px-4 py-2.5">
               <dt className="text-[13px] text-[var(--text-muted)]">完全一致 / 跨组一致</dt>
-              <dd className="m-0 mt-0.5 text-[20px] font-semibold tabular-nums text-[var(--text-primary)]">
+              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--text-primary)]">
                 {comparison.summary.matchCount}{' '}
                 <span className="text-[14px] font-normal text-[var(--status-moved)]">
                   / {comparison.summary.movedCount}
                 </span>
               </dd>
             </div>
-            <div className="px-4 py-3">
-              <dt className="text-[13px] text-[var(--text-muted)]">数量差异项</dt>
-              <dd className="m-0 mt-0.5 text-[20px] font-semibold tabular-nums text-[var(--status-qty)]">
+            <div className="px-4 py-2.5">
+              <dt className="text-[13px] text-[var(--text-muted)]">数量冲突项</dt>
+              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--status-qty)]">
                 {comparison.summary.qtyDiffCount}
               </dd>
             </div>
-            <div className="px-4 py-3">
-              <dt className="text-[13px] text-[var(--text-muted)]">仅 BOM A / 仅 BOM B</dt>
-              <dd className="m-0 mt-0.5 text-[20px] font-semibold tabular-nums">
+            <div className="px-4 py-2.5">
+              <dt className="text-[13px] text-[var(--text-muted)]">仅左表 / 仅右表</dt>
+              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums">
                 <span className="text-[var(--status-only-a)]">
                   {comparison.summary.onlyACount}
                 </span>{' '}
@@ -404,10 +413,10 @@ export default function App() {
                 </span>
               </dd>
             </div>
-            <div className="px-4 py-3 bg-[#f8fafc]">
-              <dt className="text-[13px] text-[var(--text-muted)]">核心器件差异</dt>
+            <div className="px-4 py-2.5 bg-[#f8fafc]">
+              <dt className="text-[13px] text-[var(--text-muted)]">核心器件冲突</dt>
               <dd className="m-0 mt-0.5 flex items-baseline justify-between gap-2">
-                <span className="text-[20px] font-semibold tabular-nums text-[var(--status-only-a)]">
+                <span className="text-[19px] font-semibold tabular-nums text-[var(--status-only-a)]">
                   {comparison.summary.coreDiffCount}
                 </span>
                 <button
@@ -422,7 +431,7 @@ export default function App() {
           </dl>
         </section>
 
-        {/* Single-row accessible workspace tabs */}
+        {/* Accessible workspace tabs (Default: Original Excel Hierarchy Comparison) */}
         <div>
           <div
             role="tablist"
@@ -444,24 +453,44 @@ export default function App() {
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 className="workspace-tab"
               >
+                {tab.id === 'hierarchy' && <Network size={15} aria-hidden="true" />}
                 {tab.id === 'diff' && <GitCompareArrows size={15} aria-hidden="true" />}
                 {tab.id === 'groups' && <Layers size={15} aria-hidden="true" />}
-                {tab.id === 'tree' && <FileSpreadsheet size={15} aria-hidden="true" />}
                 {tab.id === 'vc' && <ListChecks size={15} aria-hidden="true" />}
                 <span>{tab.label}</span>
               </button>
             ))}
           </div>
 
-          {/* Tab Panel Content Container */}
           <div className="bg-[var(--bg-surface)] border-x border-b border-[var(--border-subtle)] rounded-b-[6px] p-4 sm:p-5">
+            {activeTab === 'hierarchy' && (
+              <div role="tabpanel" aria-labelledby="tab-hierarchy">
+                <HierarchyDiffView
+                  hierarchy={hierarchy}
+                  diffRows={comparison.rows}
+                  orderLabelA={orderLabelA}
+                  orderLabelB={orderLabelB}
+                  mode={mode}
+                  scope={scope}
+                  applySubstitutes={applySubstitutes}
+                  sharedKitCount={comparison.sharedKitSNumbers.length}
+                  onChangeMode={setMode}
+                  onChangeScope={(nextScope) => {
+                    setScope(nextScope);
+                    setSelectedGroup('all');
+                  }}
+                  onToggleSubstitutes={setApplySubstitutes}
+                  onInspectDiffRow={setSelectedRow}
+                />
+              </div>
+            )}
+
             {activeTab === 'diff' && (
               <div
                 role="tabpanel"
                 aria-labelledby="tab-diff"
                 className="space-y-4"
               >
-                {/* Comparison mode & filters toolbar */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
                   <div
                     className="segmented-group"
@@ -526,7 +555,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Search & semantic filters row */}
                 <div className="flex flex-wrap items-center gap-2.5">
                   <label className="relative flex-1 min-w-[220px] max-w-[360px]">
                     <Search
@@ -617,12 +645,6 @@ export default function App() {
               </div>
             )}
 
-            {activeTab === 'tree' && (
-              <div role="tabpanel" aria-labelledby="tab-tree">
-                <TreeExplorerView bomA={parsedA} bomB={parsedB} scope={scope} />
-              </div>
-            )}
-
             {activeTab === 'vc' && (
               <div role="tabpanel" aria-labelledby="tab-vc">
                 <VcChecklistView
@@ -641,13 +663,11 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-4 text-[13px] text-[var(--text-muted)] flex flex-wrap items-center justify-between gap-2">
+      <footer className="max-w-[1520px] w-full mx-auto px-4 sm:px-6 py-4 text-[13px] text-[var(--text-muted)] flex flex-wrap items-center justify-between gap-2">
         <span>
-          ElecBOM Diff Studio | SAP CS12 多层级 BOM 与 EPLAN P8 Location 电气清单对比工具
+          ElecBOM Diff Studio | 原 Excel 层级电气 BOM 对比工作台（支持任意 SAP / EPLAN Excel 拖放对比）
         </span>
-        <span>
-          支持 RS 电气 2 层级框架 (E031RS0001 / I031RS0001 / E_0451X / E_0441X / E_0471X / E_0472X / E_0473X / E031RS00LP)
-        </span>
+        {workerStatus && <span>{workerStatus}</span>}
       </footer>
 
       <TraceDrawer
@@ -655,23 +675,6 @@ export default function App() {
         orderLabelA={orderLabelA}
         orderLabelB={orderLabelB}
         onClose={() => setSelectedRow(null)}
-      />
-
-      <UploadDialog
-        open={uploadOpen}
-        metaALabel={`${orderLabelA} (${parsedA.meta.fileName})`}
-        metaBLabel={`${orderLabelB} (${parsedB.meta.fileName})`}
-        vcLabel={vcList ? `${vcList.fileName} [${vcList.sheetName}]` : '未加载'}
-        onClose={() => setUploadOpen(false)}
-        onLoadBomA={setRawA}
-        onLoadBomB={setRawB}
-        onLoadVc={(vc) => {
-          setVcList(vc);
-          if (vc.substitutes.length > 0) {
-            setSubstitutes(vc.substitutes);
-          }
-        }}
-        onResetSamples={handleResetSamples}
       />
     </div>
   );

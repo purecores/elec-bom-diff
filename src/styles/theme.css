@@ -187,10 +187,39 @@ input:focus-visible,
   color: var(--text-primary);
 }
 
-.segmented-option[aria-checked='true'] {
+.segmented-option[aria-checked='true'],
+.segmented-option[data-active='true'] {
   color: var(--text-primary);
   background-color: var(--bg-surface);
   box-shadow: 0 1px 2px rgb(15 23 42 / 0.08);
+}
+
+/* Always-visible drag-and-drop BOM file slot */
+.bom-dropzone {
+  display: block;
+  padding: 0.75rem 0.875rem;
+  background-color: var(--bg-canvas);
+  border: 1.5px dashed var(--border-strong);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.bom-dropzone:hover,
+.bom-dropzone[data-dragging='true'] {
+  border-color: var(--accent);
+  background-color: var(--accent-tint);
+}
+
+.bom-dropzone[data-side='b']:hover,
+.bom-dropzone[data-side='b'][data-dragging='true'] {
+  border-color: #0f766e;
+  background-color: #f0fdfa;
+}
+
+.tree-branch {
+  position: relative;
 }
 
 /* Data table container with sticky header and containment */
