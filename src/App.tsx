@@ -6,6 +6,7 @@ import {
   ListChecks,
   Network,
   Search,
+  Split,
 } from 'lucide-react';
 import sampleBundleJson from '../shared/sampleData.json';
 import {
@@ -13,6 +14,7 @@ import {
   compareBoms,
   crossCheckVcList,
   parseBomDataset,
+  reallocateBomToTemplate,
 } from '../shared/bomEngine';
 import { getL2GroupInfo } from '../shared/l2Catalog';
 import type {
@@ -26,8 +28,12 @@ import type {
   SubstituteRule,
   VcChecklistData,
 } from '../shared/types';
-import { exportDiffToWorkbook } from './utils/excelParser';
+import {
+  exportDiffToWorkbook,
+  exportReallocatedWorkbook,
+} from './utils/excelParser';
 import { BomDropBar } from './components/BomDropBar';
+import { ReallocatedDiffView } from './components/ReallocatedDiffView';
 import { HierarchyDiffView } from './components/HierarchyDiffView';
 import { DiffTable } from './components/DiffTable';
 import { TraceDrawer } from './components/TraceDrawer';
@@ -36,10 +42,11 @@ import { VcChecklistView } from './components/VcChecklistView';
 
 const initialSamples = sampleBundleJson as SampleBundle;
 
-type WorkspaceTab = 'hierarchy' | 'diff' | 'groups' | 'vc';
+type WorkspaceTab = 'reallocated' | 'hierarchy' | 'diff' | 'groups' | 'vc';
 
 const TABS: { id: WorkspaceTab; label: string }[] = [
-  { id: 'hierarchy', label: '原表层级对比' },
+  { id: 'reallocated', label: '按 VC 层级重分配对照' },
+  { id: 'hierarchy', label: '原表双树对照' },
   { id: 'diff', label: '汇总差异清单' },
   { id: 'groups', label: '2 层级组统计' },
   { id: 'vc', label: 'VC 选配与 1:1 替换' },
@@ -51,9 +58,11 @@ export default function App() {
   const [vcList, setVcList] = useState<VcChecklistData | null>(initialSamples.vcList);
   const [isUsingSample, setIsUsingSample] = useState(true);
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('hierarchy');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('reallocated');
   const [scope, setScope] = useState<ComparisonScope>('electrical');
   const [mode, setMode] = useState<ComparisonMode>('global-leaf');
+  const [allowCrossGroup, setAllowCrossGroup] = useState(true);
+  const [templateSideOverride, setTemplateSideOverride] = useState<'A' | 'B' | null>(null);
   const [applySubstitutes, setApplySubstitutes] = useState(false);
   const [substitutes, setSubstitutes] = useState<SubstituteRule[]>(
     initialSamples.vcList.substitutes
@@ -70,6 +79,7 @@ export default function App() {
   const [workerStatus, setWorkerStatus] = useState<string | null>(null);
 
   const tabRefs = useRef<Record<WorkspaceTab, HTMLButtonElement | null>>({
+    reallocated: null,
     hierarchy: null,
     diff: null,
     groups: null,
@@ -100,6 +110,15 @@ export default function App() {
   const parsedA = useMemo(() => parseBomDataset(rawA), [rawA]);
   const parsedB = useMemo(() => parseBomDataset(rawB), [rawB]);
 
+  // Auto-detect VC hierarchy template side unless user explicitly chose one
+  const activeTemplateSide: 'A' | 'B' = useMemo(() => {
+    if (templateSideOverride) return templateSideOverride;
+    if (parsedB.sourceStyle === 'vc-hierarchy' && parsedA.sourceStyle !== 'vc-hierarchy') {
+      return 'B';
+    }
+    return 'A';
+  }, [templateSideOverride, parsedA.sourceStyle, parsedB.sourceStyle]);
+
   const compareOptions = useMemo(
     () => ({
       scope,
@@ -115,6 +134,25 @@ export default function App() {
     () => compareBoms(parsedA, parsedB, compareOptions),
     [parsedA, parsedB, compareOptions]
   );
+
+  const reallocation = useMemo(() => {
+    const templateBom = activeTemplateSide === 'A' ? parsedA : parsedB;
+    const sourceBom = activeTemplateSide === 'A' ? parsedB : parsedA;
+    return reallocateBomToTemplate(templateBom, sourceBom, activeTemplateSide, {
+      scope,
+      allowCrossGroup,
+      applySubstitutes,
+      substitutes,
+    });
+  }, [
+    parsedA,
+    parsedB,
+    activeTemplateSide,
+    scope,
+    allowCrossGroup,
+    applySubstitutes,
+    substitutes,
+  ]);
 
   const hierarchy = useMemo(
     () =>
@@ -187,17 +225,34 @@ export default function App() {
     ? `${parsedB.meta.orderNo}/${parsedB.meta.itemNo || '2001'}`
     : parsedB.meta.fileName;
 
-  const handleExportXlsx = () => {
-    const bytes = exportDiffToWorkbook(comparison);
+  const downloadBytes = (bytes: Uint8Array, fileName: string) => {
     const blob = new Blob([bytes.buffer as ArrayBuffer], {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Electrical_BOM_Diff_${parsedA.meta.orderNo || 'A'}_vs_${parsedB.meta.orderNo || 'B'}.xlsx`;
+    a.download = fileName;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportXlsx = () => {
+    if (activeTab === 'reallocated') {
+      handleExportReallocated();
+      return;
+    }
+    downloadBytes(
+      exportDiffToWorkbook(comparison),
+      `Electrical_BOM_Diff_${parsedA.meta.orderNo || 'A'}_vs_${parsedB.meta.orderNo || 'B'}.xlsx`
+    );
+  };
+
+  const handleExportReallocated = () => {
+    downloadBytes(
+      exportReallocatedWorkbook(reallocation),
+      `VC_Reallocated_BOM_${reallocation.templateMeta.orderNo || 'Template'}_vs_${reallocation.sourceMeta.orderNo || 'Source'}.xlsx`
+    );
   };
 
   const handleExportCsv = async () => {
@@ -277,6 +332,7 @@ export default function App() {
   const handleSwapBoms = () => {
     setRawA(rawB);
     setRawB(rawA);
+    setTemplateSideOverride(null);
     setSelectedRow(null);
   };
 
@@ -286,6 +342,7 @@ export default function App() {
     setVcList(initialSamples.vcList);
     setSubstitutes(initialSamples.vcList.substitutes);
     setIsUsingSample(true);
+    setTemplateSideOverride(null);
     setSelectedGroup('all');
     setCategoryFilter('all');
     setStatusFilter('diffs');
@@ -318,7 +375,7 @@ export default function App() {
               ElecBOM Diff Studio
             </h1>
             <span className="hidden md:inline text-[14px] text-[var(--text-muted)] border-l border-[var(--border-subtle)] pl-3 truncate">
-              原表层级电气 BOM 对比工作台
+              VC 层级重分配 &amp; 电气 BOM 对比工作台
             </span>
           </div>
 
@@ -344,7 +401,7 @@ export default function App() {
       </header>
 
       <main className="flex-1 max-w-[1520px] w-full mx-auto px-4 sm:px-6 py-4 space-y-4">
-        {/* Always-visible Excel Drag & Drop Selector for ANY two BOM spreadsheets */}
+        {/* Always-visible Excel Drag & Drop Selector */}
         <BomDropBar
           bomA={parsedA}
           bomB={parsedB}
@@ -353,10 +410,12 @@ export default function App() {
           onLoadBomA={(d) => {
             setRawA(d);
             setIsUsingSample(false);
+            setTemplateSideOverride(null);
           }}
           onLoadBomB={(d) => {
             setRawB(d);
             setIsUsingSample(false);
+            setTemplateSideOverride(null);
           }}
           onLoadVc={(vc) => {
             setVcList(vc);
@@ -370,46 +429,43 @@ export default function App() {
 
         {/* Compact hairline-divided KPI strip */}
         <section
-          aria-label="BOM 对比统计概览"
+          aria-label="BOM 核销与差异概览"
           className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-[6px] overflow-hidden"
         >
           <dl className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)] m-0">
             <div className="px-4 py-2.5">
-              <dt className="text-[13px] text-[var(--text-muted)]">唯一底层物料</dt>
-              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--text-primary)]">
-                {comparison.summary.totalUnique}
-              </dd>
-            </div>
-            <div className="px-4 py-2.5">
-              <dt className="text-[13px] text-[var(--text-muted)]">总量一致率</dt>
+              <dt className="text-[13px] text-[var(--text-muted)]">VC 基准行核销率</dt>
               <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--status-only-b)]">
-                {comparison.summary.matchRate.toFixed(1)}%
+                {reallocation.summary.fulfillmentRate.toFixed(1)}%
               </dd>
             </div>
             <div className="px-4 py-2.5">
-              <dt className="text-[13px] text-[var(--text-muted)]">完全一致 / 跨组一致</dt>
+              <dt className="text-[13px] text-[var(--text-muted)]">同组 / 跨组满额行</dt>
               <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--text-primary)]">
-                {comparison.summary.matchCount}{' '}
+                {reallocation.summary.sameGroupFullCount}{' '}
                 <span className="text-[14px] font-normal text-[var(--status-moved)]">
-                  / {comparison.summary.movedCount}
+                  / {reallocation.summary.crossGroupFullCount}
                 </span>
               </dd>
             </div>
             <div className="px-4 py-2.5">
-              <dt className="text-[13px] text-[var(--text-muted)]">数量冲突项</dt>
-              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--status-qty)]">
-                {comparison.summary.qtyDiffCount}
+              <dt className="text-[13px] text-[var(--text-muted)]">基准短缺 / 缺失行</dt>
+              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--status-only-a)]">
+                {reallocation.summary.shortageRowCount}
               </dd>
             </div>
             <div className="px-4 py-2.5">
-              <dt className="text-[13px] text-[var(--text-muted)]">仅左表 / 仅右表</dt>
-              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums">
-                <span className="text-[var(--status-only-a)]">
-                  {comparison.summary.onlyACount}
-                </span>{' '}
-                <span className="text-[var(--text-muted)] font-normal">/</span>{' '}
-                <span className="text-[var(--status-only-b)]">
-                  {comparison.summary.onlyBCount}
+              <dt className="text-[13px] text-[var(--text-muted)]">对侧多出 / 余量项</dt>
+              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--status-only-b)]">
+                +{reallocation.summary.surplusItemCount}
+              </dd>
+            </div>
+            <div className="px-4 py-2.5">
+              <dt className="text-[13px] text-[var(--text-muted)]">唯一料总数 / 仅A·B</dt>
+              <dd className="m-0 mt-0.5 text-[19px] font-semibold tabular-nums text-[var(--text-primary)]">
+                {comparison.summary.totalUnique}{' '}
+                <span className="text-[13px] font-normal text-[var(--text-muted)]">
+                  ({comparison.summary.onlyACount}/{comparison.summary.onlyBCount})
                 </span>
               </dd>
             </div>
@@ -431,7 +487,7 @@ export default function App() {
           </dl>
         </section>
 
-        {/* Accessible workspace tabs (Default: Original Excel Hierarchy Comparison) */}
+        {/* Accessible workspace tabs (Default: VC Hierarchy Reallocation Diff!) */}
         <div>
           <div
             role="tablist"
@@ -453,6 +509,7 @@ export default function App() {
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 className="workspace-tab"
               >
+                {tab.id === 'reallocated' && <Split size={15} aria-hidden="true" />}
                 {tab.id === 'hierarchy' && <Network size={15} aria-hidden="true" />}
                 {tab.id === 'diff' && <GitCompareArrows size={15} aria-hidden="true" />}
                 {tab.id === 'groups' && <Layers size={15} aria-hidden="true" />}
@@ -463,6 +520,30 @@ export default function App() {
           </div>
 
           <div className="bg-[var(--bg-surface)] border-x border-b border-[var(--border-subtle)] rounded-b-[6px] p-4 sm:p-5">
+            {activeTab === 'reallocated' && (
+              <div role="tabpanel" aria-labelledby="tab-reallocated">
+                <ReallocatedDiffView
+                  result={reallocation}
+                  diffRows={comparison.rows}
+                  orderLabelA={orderLabelA}
+                  orderLabelB={orderLabelB}
+                  scope={scope}
+                  allowCrossGroup={allowCrossGroup}
+                  applySubstitutes={applySubstitutes}
+                  templateSide={activeTemplateSide}
+                  onChangeScope={(nextScope) => {
+                    setScope(nextScope);
+                    setSelectedGroup('all');
+                  }}
+                  onToggleCrossGroup={setAllowCrossGroup}
+                  onToggleSubstitutes={setApplySubstitutes}
+                  onChangeTemplateSide={setTemplateSideOverride}
+                  onExportReallocated={handleExportReallocated}
+                  onInspectDiffRow={setSelectedRow}
+                />
+              </div>
+            )}
+
             {activeTab === 'hierarchy' && (
               <div role="tabpanel" aria-labelledby="tab-hierarchy">
                 <HierarchyDiffView
@@ -665,7 +746,7 @@ export default function App() {
 
       <footer className="max-w-[1520px] w-full mx-auto px-4 sm:px-6 py-4 text-[13px] text-[var(--text-muted)] flex flex-wrap items-center justify-between gap-2">
         <span>
-          ElecBOM Diff Studio | 原 Excel 层级电气 BOM 对比工作台（支持任意 SAP / EPLAN Excel 拖放对比）
+          ElecBOM Diff Studio | 按 VC 层级重分配核销与多模式电气 BOM 对比工具
         </span>
         {workerStatus && <span>{workerStatus}</span>}
       </footer>

@@ -258,3 +258,90 @@ export interface AlignedHierarchyDiffResult {
   maxLevel: number;
 }
 
+export type ReallocStatus =
+  | 'exact_same_group'
+  | 'exact_cross_group'
+  | 'partial_shortage'
+  | 'missing'
+  | 'group_parent';
+
+export interface ReallocSourceRef {
+  sourceL2: string;
+  sourceRowIndex: number;
+  allocatedQty: number;
+  isCrossGroup: boolean;
+  originalComponent: string;
+}
+
+export interface ReallocatedBomNode extends BomTreeNode {
+  canonicalComponent: string;
+  reallocStatus: ReallocStatus;
+  needQty: number;
+  allocatedQty: number;
+  shortageQty: number;
+  sources: ReallocSourceRef[];
+  substituteApplied?: string;
+  /** Rollup stats for parent S-numbers and L2 groups */
+  subtreeLeafCount: number;
+  subtreeFullMatchCount: number;
+  subtreeCrossGroupCount: number;
+  subtreeShortageCount: number;
+  children: ReallocatedBomNode[];
+}
+
+export interface SurplusPoolItem {
+  id: string;
+  l2Group: string;
+  rowIndex: number;
+  level: number;
+  component: string;
+  canonicalComponent: string;
+  description: string;
+  size: string;
+  uom: string;
+  originalQty: number;
+  surplusQty: number;
+  isCompletelyExtra: boolean;
+  category: MaterialCategory;
+}
+
+export interface ReallocatedL2Section {
+  key: string;
+  l1Group: string;
+  l2Code: string;
+  labelZh: string;
+  location: string;
+  isElectrical: boolean;
+  templateNode: ReallocatedBomNode | null;
+  surplusItems: SurplusPoolItem[];
+  leafCount: number;
+  sameGroupFullCount: number;
+  crossGroupFullCount: number;
+  shortageCount: number;
+  surplusCount: number;
+}
+
+export interface ReallocationOptions {
+  scope: ComparisonScope;
+  allowCrossGroup: boolean;
+  applySubstitutes: boolean;
+  substitutes: SubstituteRule[];
+}
+
+export interface ReallocationResult {
+  templateSide: 'A' | 'B';
+  templateMeta: BomMeta;
+  sourceMeta: BomMeta;
+  sections: ReallocatedL2Section[];
+  summary: {
+    totalTemplateLeaves: number;
+    sameGroupFullCount: number;
+    crossGroupFullCount: number;
+    shortageRowCount: number;
+    missingRowCount: number;
+    surplusItemCount: number;
+    fulfillmentRate: number;
+  };
+}
+
+

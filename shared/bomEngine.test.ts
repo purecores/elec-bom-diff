@@ -6,6 +6,7 @@ import {
   compareBoms,
   crossCheckVcList,
   parseBomDataset,
+  reallocateBomToTemplate,
 } from './bomEngine';
 import type { ComparisonOptions, SampleBundle } from './types';
 
@@ -147,5 +148,36 @@ describe('Electrical BOM Engine (RS-I C4 CONTROL ground truth)', () => {
     expect(panelLeaf?.conflictState).toBe('only_self');
     expect(panelLeaf?.selfTotalQty).toBe(1);
     expect(panelLeaf?.counterpartQty).toBe(0);
+  });
+
+  it('reallocates EPLAN BOM B onto VC BOM A hierarchy in exact VC order with surplus pool', () => {
+    const realloc = reallocateBomToTemplate(bomA, bomB, 'A', {
+      scope: 'electrical',
+      allowCrossGroup: true,
+      applySubstitutes: false,
+      substitutes: sampleData.vcList.substitutes,
+    });
+
+    expect(realloc.summary.totalTemplateLeaves).toBe(477);
+    expect(realloc.summary.sameGroupFullCount).toBe(301);
+    expect(realloc.summary.crossGroupFullCount).toBe(149);
+    expect(realloc.summary.shortageRowCount).toBe(27);
+    expect(realloc.summary.surplusItemCount).toBe(44);
+    expect(realloc.summary.fulfillmentRate).toBe(94.3);
+
+    // Check E_0471X > 851165309 > 851165876 CONTROL PANEL is marked missing with 0 allocated
+    const sec471 = realloc.sections.find((s) => s.l2Code === 'E_0471X');
+    const plateS3 = sec471?.templateNode?.children.find((c) => c.component === '851165309');
+    expect(plateS3?.subtreeShortageCount).toBe(2);
+    const panelLeaf = plateS3?.children.find((c) => c.component === '851165876');
+    expect(panelLeaf?.reallocStatus).toBe('missing');
+    expect(panelLeaf?.needQty).toBe(1);
+    expect(panelLeaf?.allocatedQty).toBe(0);
+
+    // Check E_0471X surplus contains 166325880 DIODE CLAMP (+4)
+    const diodeSurplus = sec471?.surplusItems.find((s) => s.component === '166325880');
+    expect(diodeSurplus).toBeDefined();
+    expect(diodeSurplus?.surplusQty).toBe(4);
+    expect(diodeSurplus?.isCompletelyExtra).toBe(true);
   });
 });

@@ -20,7 +20,13 @@ import type {
   NodeConflictState,
   ParsedBom,
   RawBomDataset,
+  ReallocatedBomNode,
+  ReallocatedL2Section,
+  ReallocationOptions,
+  ReallocationResult,
+  ReallocSourceRef,
   SubstituteRule,
+  SurplusPoolItem,
   VcChecklistData,
   VcCrossCheckRow,
   VcCrossCheckSummary,
@@ -981,5 +987,354 @@ export function buildAlignedHierarchyDiff(
     totalMovedA,
     totalMovedB,
     maxLevel,
+  };
+}
+
+export function reallocateBomToTemplate(
+  templateBom: ParsedBom,
+  sourceBom: ParsedBom,
+  templateSide: 'A' | 'B',
+  options: ReallocationOptions
+): ReallocationResult {
+  const subMap = buildSubstituteMap(options.substitutes, options.applySubstitutes);
+
+  const scopeMatches = (isElectrical: boolean): boolean => {
+    if (options.scope === 'electrical') return isElectrical;
+    if (options.scope === 'mechanical') return !isElectrical;
+    return true;
+  };
+
+  interface PoolEntry {
+    id: string;
+    l2Group: string;
+    l1Group: string;
+    isElectrical: boolean;
+    rowIndex: number;
+    level: number;
+    component: string;
+    canonicalComponent: string;
+    description: string;
+    size: string;
+    uom: string;
+    originalQty: number;
+    remainingQty: number;
+    usedQty: number;
+  }
+
+  const poolByCanonical = new Map<string, PoolEntry[]>();
+  const sourceL2Meta = new Map<string, { l1Group: string; desc: string; isElectrical: boolean; rowIndex: number }>();
+
+  const collectSourcePool = (node: BomTreeNode) => {
+    if (node.level === 2 && scopeMatches(node.isElectrical)) {
+      if (!sourceL2Meta.has(node.component)) {
+        sourceL2Meta.set(node.component, {
+          l1Group: node.l1Group,
+          desc: node.description,
+          isElectrical: node.isElectrical,
+          rowIndex: node.rowIndex,
+        });
+      }
+    }
+    if (
+      node.level >= 3 &&
+      node.children.length === 0 &&
+      node.l2Group &&
+      scopeMatches(node.isElectrical)
+    ) {
+      const sub = subMap.get(node.component);
+      const canonical = sub ? sub.target : node.component;
+      const entry: PoolEntry = {
+        id: `src-${node.rowIndex}`,
+        l2Group: node.l2Group,
+        l1Group: node.l1Group,
+        isElectrical: node.isElectrical,
+        rowIndex: node.rowIndex,
+        level: node.level,
+        component: node.component,
+        canonicalComponent: canonical,
+        description: node.description,
+        size: node.size,
+        uom: node.uom,
+        originalQty: node.qty,
+        remainingQty: node.qty,
+        usedQty: 0,
+      };
+      const list = poolByCanonical.get(canonical);
+      if (list) list.push(entry);
+      else poolByCanonical.set(canonical, [entry]);
+    }
+    for (const ch of node.children) collectSourcePool(ch);
+  };
+  for (const r of sourceBom.tree) collectSourcePool(r);
+
+  // Clone template L2 nodes into ReallocatedBomNode trees and collect leaf refs in exact Excel order
+  const templateL2Map = new Map<string, ReallocatedBomNode>();
+  const templateLeaves: ReallocatedBomNode[] = [];
+
+  const cloneNode = (node: BomTreeNode): ReallocatedBomNode => {
+    const sub = subMap.get(node.component);
+    const canonical = sub ? sub.target : node.component;
+    const children = node.children.map(cloneNode);
+    const isLeaf = node.level >= 3 && children.length === 0;
+    const cloned: ReallocatedBomNode = {
+      ...node,
+      canonicalComponent: canonical,
+      reallocStatus: isLeaf ? 'missing' : 'group_parent',
+      needQty: isLeaf ? node.qty : 0,
+      allocatedQty: 0,
+      shortageQty: isLeaf ? node.qty : 0,
+      sources: [],
+      substituteApplied: sub?.note,
+      subtreeLeafCount: isLeaf ? 1 : 0,
+      subtreeFullMatchCount: 0,
+      subtreeCrossGroupCount: 0,
+      subtreeShortageCount: 0,
+      children,
+    };
+    if (isLeaf) {
+      templateLeaves.push(cloned);
+    }
+    return cloned;
+  };
+
+  const collectTemplateL2 = (node: BomTreeNode) => {
+    if (node.level === 2 && scopeMatches(node.isElectrical)) {
+      const key = templateL2Map.has(node.component)
+        ? `${node.component}#${node.rowIndex}`
+        : node.component;
+      templateL2Map.set(key, cloneNode(node));
+      return;
+    }
+    for (const ch of node.children) collectTemplateL2(ch);
+  };
+  for (const r of templateBom.tree) collectTemplateL2(r);
+
+  const allocateFromPool = (leaf: ReallocatedBomNode, sameGroupOnly: boolean) => {
+    let remNeed = roundQty(leaf.needQty - leaf.allocatedQty);
+    if (remNeed <= EPS) return;
+    const candidates = poolByCanonical.get(leaf.canonicalComponent);
+    if (!candidates) return;
+
+    for (const entry of candidates) {
+      if (entry.remainingQty <= EPS) continue;
+      if (sameGroupOnly && entry.l2Group !== leaf.l2Group) continue;
+
+      const take = roundQty(Math.min(remNeed, entry.remainingQty));
+      if (take <= EPS) continue;
+
+      entry.remainingQty = roundQty(entry.remainingQty - take);
+      entry.usedQty = roundQty(entry.usedQty + take);
+      leaf.allocatedQty = roundQty(leaf.allocatedQty + take);
+      remNeed = roundQty(remNeed - take);
+
+      const ref: ReallocSourceRef = {
+        sourceL2: entry.l2Group,
+        sourceRowIndex: entry.rowIndex,
+        allocatedQty: take,
+        isCrossGroup: entry.l2Group !== leaf.l2Group,
+        originalComponent: entry.component,
+      };
+      leaf.sources.push(ref);
+
+      if (remNeed <= EPS) break;
+    }
+  };
+
+  // Pass 1: Strict same L2 group allocation first
+  for (const leaf of templateLeaves) {
+    allocateFromPool(leaf, true);
+  }
+
+  // Pass 2: Cross-L2 group reallocation (if enabled)
+  if (options.allowCrossGroup) {
+    for (const leaf of templateLeaves) {
+      allocateFromPool(leaf, false);
+    }
+  }
+
+  // Finalize leaf statuses
+  let sameGroupFullCount = 0;
+  let crossGroupFullCount = 0;
+  let shortageRowCount = 0;
+  let missingRowCount = 0;
+
+  for (const leaf of templateLeaves) {
+    leaf.shortageQty = roundQty(Math.max(0, leaf.needQty - leaf.allocatedQty));
+    if (leaf.shortageQty <= EPS) {
+      const usedCross = leaf.sources.some((s) => s.isCrossGroup);
+      if (usedCross) {
+        leaf.reallocStatus = 'exact_cross_group';
+        crossGroupFullCount += 1;
+      } else {
+        leaf.reallocStatus = 'exact_same_group';
+        sameGroupFullCount += 1;
+      }
+    } else if (leaf.allocatedQty > EPS) {
+      leaf.reallocStatus = 'partial_shortage';
+      shortageRowCount += 1;
+    } else {
+      leaf.reallocStatus = 'missing';
+      shortageRowCount += 1;
+      missingRowCount += 1;
+    }
+  }
+
+  // Roll up parent S-number & L2 stats bottom-up
+  const rollupNode = (node: ReallocatedBomNode) => {
+    if (node.level >= 3 && node.children.length === 0) {
+      node.subtreeLeafCount = 1;
+      node.subtreeFullMatchCount =
+        node.reallocStatus === 'exact_same_group' ||
+        node.reallocStatus === 'exact_cross_group'
+          ? 1
+          : 0;
+      node.subtreeCrossGroupCount =
+        node.reallocStatus === 'exact_cross_group' ? 1 : 0;
+      node.subtreeShortageCount =
+        node.reallocStatus === 'partial_shortage' ||
+        node.reallocStatus === 'missing'
+          ? 1
+          : 0;
+      return;
+    }
+
+    let leaves = 0;
+    let full = 0;
+    let cross = 0;
+    let short = 0;
+    for (const ch of node.children) {
+      rollupNode(ch);
+      leaves += ch.subtreeLeafCount;
+      full += ch.subtreeFullMatchCount;
+      cross += ch.subtreeCrossGroupCount;
+      short += ch.subtreeShortageCount;
+    }
+    node.subtreeLeafCount = leaves;
+    node.subtreeFullMatchCount = full;
+    node.subtreeCrossGroupCount = cross;
+    node.subtreeShortageCount = short;
+  };
+
+  for (const l2Node of templateL2Map.values()) {
+    rollupNode(l2Node);
+  }
+
+  // Group leftover surplus pool items by their original Source L2 group
+  const surplusByL2 = new Map<string, SurplusPoolItem[]>();
+  let surplusItemCount = 0;
+
+  for (const entries of poolByCanonical.values()) {
+    for (const entry of entries) {
+      if (entry.remainingQty <= EPS) continue;
+      surplusItemCount += 1;
+      const item: SurplusPoolItem = {
+        id: entry.id,
+        l2Group: entry.l2Group,
+        rowIndex: entry.rowIndex,
+        level: entry.level,
+        component: entry.component,
+        canonicalComponent: entry.canonicalComponent,
+        description: entry.description,
+        size: entry.size,
+        uom: entry.uom,
+        originalQty: entry.originalQty,
+        surplusQty: entry.remainingQty,
+        isCompletelyExtra: entry.usedQty <= EPS,
+        category: classifyMaterialCategory(entry.description, entry.uom),
+      };
+      const list = surplusByL2.get(entry.l2Group);
+      if (list) list.push(item);
+      else surplusByL2.set(entry.l2Group, [item]);
+    }
+  }
+
+  for (const list of surplusByL2.values()) {
+    list.sort((a, b) => {
+      if (a.isCompletelyExtra !== b.isCompletelyExtra) {
+        return a.isCompletelyExtra ? -1 : 1;
+      }
+      const coreA = a.category === 'core' ? 0 : 1;
+      const coreB = b.category === 'core' ? 0 : 1;
+      if (coreA !== coreB) return coreA - coreB;
+      return a.rowIndex - b.rowIndex;
+    });
+  }
+
+  // Combine template L2 sections + any L2 sections that exist only in Source BOM
+  const allKeys = Array.from(
+    new Set([...templateL2Map.keys(), ...sourceL2Meta.keys()])
+  );
+
+  allKeys.sort((ka, kb) => {
+    const ta = templateL2Map.get(ka);
+    const tb = templateL2Map.get(kb);
+    const sa = sourceL2Meta.get(ka);
+    const sb = sourceL2Meta.get(kb);
+    const codeA = ta?.component ?? ka;
+    const codeB = tb?.component ?? kb;
+    const elecA = ta?.isElectrical ?? sa?.isElectrical ?? isElectricalL2Code(codeA);
+    const elecB = tb?.isElectrical ?? sb?.isElectrical ?? isElectricalL2Code(codeB);
+    const wa = l2SortWeight(codeA, elecA);
+    const wb = l2SortWeight(codeB, elecB);
+    if (wa[0] !== wb[0]) return wa[0] - wb[0];
+    if (wa[1] !== wb[1]) return wa[1] - wb[1];
+    return (ta?.rowIndex ?? sa?.rowIndex ?? 0) - (tb?.rowIndex ?? sb?.rowIndex ?? 0);
+  });
+
+  const sections: ReallocatedL2Section[] = allKeys.map((key) => {
+    const tNode = templateL2Map.get(key) ?? null;
+    const sMeta = sourceL2Meta.get(key);
+    const l2Code = tNode?.component ?? key;
+    const l1Group = tNode?.l1Group ?? sMeta?.l1Group ?? '';
+    const isElectrical = tNode?.isElectrical ?? sMeta?.isElectrical ?? isElectricalL2Code(l2Code);
+    const info = getL2GroupInfo(l2Code, tNode?.description ?? sMeta?.desc ?? '');
+    const surplusItems = surplusByL2.get(l2Code) ?? [];
+
+    const leafCount = tNode?.subtreeLeafCount ?? 0;
+    const crossCount = tNode?.subtreeCrossGroupCount ?? 0;
+    const fullCount = tNode?.subtreeFullMatchCount ?? 0;
+    const sameCount = Math.max(0, fullCount - crossCount);
+    const shortCount = tNode?.subtreeShortageCount ?? 0;
+
+    return {
+      key,
+      l1Group,
+      l2Code,
+      labelZh: info.labelZh,
+      location: info.location,
+      isElectrical,
+      templateNode: tNode,
+      surplusItems,
+      leafCount,
+      sameGroupFullCount: sameCount,
+      crossGroupFullCount: crossCount,
+      shortageCount: shortCount,
+      surplusCount: surplusItems.length,
+    };
+  });
+
+  const totalTemplateLeaves = templateLeaves.length;
+  const fulfillmentRate =
+    totalTemplateLeaves > 0
+      ? Math.round(
+          ((sameGroupFullCount + crossGroupFullCount) / totalTemplateLeaves) *
+            1000
+        ) / 10
+      : 100;
+
+  return {
+    templateSide,
+    templateMeta: templateBom.meta,
+    sourceMeta: sourceBom.meta,
+    sections,
+    summary: {
+      totalTemplateLeaves,
+      sameGroupFullCount,
+      crossGroupFullCount,
+      shortageRowCount,
+      missingRowCount,
+      surplusItemCount,
+      fulfillmentRate,
+    },
   };
 }

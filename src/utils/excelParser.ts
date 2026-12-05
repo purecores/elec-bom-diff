@@ -5,6 +5,8 @@ import type {
   DiffRow,
   RawBomDataset,
   RawBomRow,
+  ReallocatedBomNode,
+  ReallocationResult,
   SubstituteRule,
   VcChecklistData,
   VcItem,
@@ -905,6 +907,182 @@ export function exportDiffToWorkbook(
   ]);
   addExportSheet(workbook, 'Group Matrix', buildGroupRows(result), [
     18, 18, 24, 12, 12, 16, 16, 10, 10, 12, 14, 10, 10, 14,
+  ]);
+
+  const output = XLSX.write(workbook, {
+    type: 'array',
+    bookType: 'xlsx',
+    cellStyles: true,
+    compression: true,
+  });
+  return new Uint8Array(output as ArrayBuffer);
+}
+
+export function exportReallocatedWorkbook(
+  result: ReallocationResult
+): Uint8Array {
+  const treeRows: ExportRows = [
+    [
+      'L2 Group',
+      'Location',
+      'Level',
+      'Component / S-Number',
+      'Description',
+      'UoM',
+      'Template (VC) Qty',
+      'Reallocated (Source) Qty',
+      'Delta',
+      'Allocation Status',
+      'Source L2 / Row Provenance',
+      'Template Row',
+    ],
+  ];
+
+  const shortageRows: ExportRows = [
+    [
+      'L2 Group',
+      'Parent S-Number',
+      'Component',
+      'Description',
+      'UoM',
+      'Template Qty',
+      'Allocated Qty',
+      'Shortage',
+      'Status',
+      'Template Row',
+    ],
+  ];
+
+  const surplusRows: ExportRows = [
+    [
+      'Source L2 Group',
+      'Component',
+      'Description',
+      'UoM',
+      'Original Qty',
+      'Surplus Qty',
+      'Type',
+      'Category',
+      'Source Row',
+    ],
+  ];
+
+  const statusText: Record<ReallocatedBomNode['reallocStatus'], string> = {
+    exact_same_group: 'Same-group full match',
+    exact_cross_group: 'Cross-group reallocated match',
+    partial_shortage: 'Partial shortage',
+    missing: 'Missing in source',
+    group_parent: 'Parent S-number / Group',
+  };
+
+  const walk = (
+    node: ReallocatedBomNode,
+    l2Code: string,
+    location: string,
+    s3Code: string
+  ) => {
+    const isLeaf = node.level >= 3 && node.children.length === 0;
+    const curS3 = node.level === 3 ? node.component : s3Code;
+    const provenance = node.sources
+      .map(
+        (s) =>
+          `${s.sourceL2}:R${s.sourceRowIndex}(${s.allocatedQty}${s.isCrossGroup ? ' cross' : ''})`
+      )
+      .join(' + ');
+
+    treeRows.push([
+      l2Code,
+      location,
+      `${'.'.repeat(Math.min(node.level, 7))}${node.level}`,
+      node.component,
+      node.description,
+      node.uom,
+      node.qty,
+      isLeaf ? node.allocatedQty : '',
+      isLeaf ? node.allocatedQty - node.needQty : '',
+      statusText[node.reallocStatus],
+      isLeaf
+        ? provenance
+        : `${node.subtreeFullMatchCount}/${node.subtreeLeafCount} matched (${node.subtreeShortageCount} short)`,
+      node.rowIndex,
+    ]);
+
+    if (
+      isLeaf &&
+      (node.reallocStatus === 'missing' ||
+        node.reallocStatus === 'partial_shortage')
+    ) {
+      shortageRows.push([
+        l2Code,
+        curS3,
+        node.component,
+        node.description,
+        node.uom,
+        node.needQty,
+        node.allocatedQty,
+        -node.shortageQty,
+        statusText[node.reallocStatus],
+        node.rowIndex,
+      ]);
+    }
+
+    for (const ch of node.children) {
+      walk(ch, l2Code, location, curS3);
+    }
+  };
+
+  for (const sec of result.sections) {
+    if (sec.templateNode) {
+      walk(sec.templateNode, sec.l2Code, sec.location, '');
+    }
+    for (const s of sec.surplusItems) {
+      treeRows.push([
+        sec.l2Code,
+        sec.location,
+        '+SURPLUS',
+        s.component,
+        s.description,
+        s.uom,
+        0,
+        s.surplusQty,
+        s.surplusQty,
+        s.isCompletelyExtra ? 'Only in source (Extra)' : 'Source surplus qty',
+        `${s.l2Group}:R${s.rowIndex} (orig ${s.originalQty})`,
+        '',
+      ]);
+      surplusRows.push([
+        s.l2Group,
+        s.component,
+        s.description,
+        s.uom,
+        s.originalQty,
+        s.surplusQty,
+        s.isCompletelyExtra ? 'Only in source' : 'Surplus remainder',
+        s.category,
+        s.rowIndex,
+      ]);
+    }
+  }
+
+  const workbook: XLSX.WorkBook = {
+    SheetNames: [],
+    Sheets: {},
+    Props: {
+      Title: 'VC-Reallocated Electrical BOM Comparison',
+      Subject: `${result.templateMeta.orderNo || 'Template'} vs ${result.sourceMeta.orderNo || 'Source'}`,
+      Author: 'ElecBOM Diff Studio',
+    },
+    Workbook: { Views: [{ RTL: false }] },
+  };
+
+  addExportSheet(workbook, 'VC Reallocated Tree', treeRows, [
+    14, 12, 10, 18, 42, 7, 15, 18, 10, 26, 36, 12,
+  ]);
+  addExportSheet(workbook, 'Shortages & Missing', shortageRows, [
+    14, 16, 16, 42, 7, 14, 14, 12, 22, 12,
+  ]);
+  addExportSheet(workbook, 'Source Surplus', surplusRows, [
+    16, 16, 42, 7, 14, 14, 20, 14, 12,
   ]);
 
   const output = XLSX.write(workbook, {
