@@ -188,11 +188,21 @@ function cellFormattedText(
 }
 
 function readRows(worksheet: XLSX.WorkSheet): CellRow[] {
+  const ref = worksheet['!ref'];
+  let range: XLSX.Range | undefined;
+  if (ref) {
+    const decoded = XLSX.utils.decode_range(ref);
+    range = {
+      s: { r: 0, c: 0 },
+      e: decoded.e,
+    };
+  }
   return XLSX.utils.sheet_to_json(worksheet, {
     header: 1,
     raw: true,
     defval: '',
-    blankrows: false,
+    blankrows: true,
+    ...(range ? { range } : {}),
   }) as CellRow[];
 }
 
@@ -391,8 +401,8 @@ export function parseSapBomWorkbook(
 
   for (let index = layout.headerRow + 1; index < layout.rows.length; index += 1) {
     const row = rowAt(layout.rows, index);
-    if (rowHasValue(row, [columns.component, columns.qty])) {
-      break;
+    if (!rowHasValue(row, [columns.component, columns.qty])) {
+      continue;
     }
     const component = textAt(row, columns.component);
     if (!component) continue;
